@@ -561,6 +561,19 @@ func cardIdentity(_ card: DetectedCard) -> String {
     "\(card.pid):\(card.cardType):\(card.text)"
 }
 
+/// True when this exact card instance is still on screen. Used to decide
+/// whether a recorded press should still suppress another press.
+///
+/// The earlier design kept the record for a fixed 600s and dropped it, which
+/// meant a question that genuinely reappeared could be pressed again. The real
+/// invariant we want is simpler: suppress a press only while that same card is
+/// still visible. Once it leaves the tree it has been answered, so a future
+/// card with identical text is a new question and may be pressed.
+func cardStillVisible(_ identity: String, in cards: [DetectedCard]) -> Bool {
+    for c in cards where cardIdentity(c) == identity { return true }
+    return false
+}
+
 struct PressRecord {
     let pressedAt: Date
 }
@@ -581,12 +594,27 @@ var signaturePresses: [String: [Date]] = [:]
 
 /// pressedCards is keyed by an element hash that can be reused once an element
 /// is deallocated, so entries are expired rather than kept forever.
-func prunePressRecords(now: Date) {
-    let keep: TimeInterval = 600
-    pressedCards = pressedCards.filter { now.timeIntervalSince($0.value.pressedAt) < keep }
+func prunePressRecords(now: Date, visible: [DetectedCard]) {
+    // A recorded press suppresses further presses only while that same card is
+    // still on screen. Once it disappears the question has been answered, so a
+    // later card with identical text is a *new* question and must be allowed to
+    // go through.
+    //
+    // Keeping records for a fixed 600s instead caused a real outage: Gemini
+    // re-asked the same command a moment after the first press, the new card had
+    // identical text, and the stale record blocked it for ten minutes.
+    let visibleIdentities = Set(visible.map { cardIdentity($0) })
+    pressedCards = pressedCards.filter { visibleIdentities.contains($0.key) }
+
     for (sig, dates) in signaturePresses {
         let fresh = dates.filter { now.timeIntervalSince($0) < 60 }
         if fresh.isEmpty { signaturePresses.removeValue(forKey: sig) } else { signaturePresses[sig] = fresh }
+    }
+    // A stuck-card marker outlives its burst window: clear it once the burst has
+    // aged out so a later card of the same kind is not blocked forever.
+    for sig in stuckCards {
+        let recent = (signaturePresses[sig] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        if recent.isEmpty { stuckCards.remove(sig) }
     }
 }
 
@@ -909,7 +937,7 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
     // This must run even when no cards are visible — that is exactly the case
     // where the user just answered the last one.
     reconcileHeldCards(visible: all)
-    prunePressRecords(now: Date())
+    prunePressRecords(now: Date(), visible: all)
 
     // No card in the foreground: a background conversation may still be blocked.
     // Its sidebar row carries the "needs attention" badge even though its card is
@@ -1096,6 +1124,20 @@ func runSelfTest() -> Int32 {
     check("网络访问 是卡片标题", isCardHeadline("网络访问"))
     check("Run command 是卡片标题", isCardHeadline("Run command"))
     check("任务计划不是卡片标题", !isCardHeadline("利用算子技能，优化第九题"))
+
+    print("[按下记录随卡片消失而清理]")
+    let c1 = DetectedCard(pid: 1, allowButton: AXUIElementCreateSystemWide(), alwaysButton: nil,
+                          denyButton: AXUIElementCreateSystemWide(), cardType: "run_command",
+                          text: "运行命令\n命令\nssh x", fingerprint: "f1")
+    pressedCards = ["1:run_command:运行命令\n命令\nssh x": PressRecord(pressedAt: Date())]
+    prunePressRecords(now: Date(), visible: [c1])
+    check("卡片仍在时保留记录", pressedCards.count == 1)
+    prunePressRecords(now: Date(), visible: [])
+    check("卡片消失后清除记录", pressedCards.isEmpty)
+    // Same text returning later must be pressable again.
+    pressedCards = ["1:run_command:运行命令\n命令\nssh x": PressRecord(pressedAt: Date())]
+    prunePressRecords(now: Date(), visible: [])
+    check("同样的文字重新出现可再次点击", pressedCards.isEmpty)
 
     print("[配置即时生效]")
     let jsonA = #"{"mode":"allow_all","switchBackground":true,"idleSeconds":30}"#
