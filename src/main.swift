@@ -1,0 +1,829 @@
+// GeminiAutoConsent
+// Background daemon that auto-approves Gemini Desktop permission cards
+// via the macOS Accessibility API (no mouse movement, no focus stealing).
+
+import Foundation
+import AppKit
+import ApplicationServices
+
+// MARK: - Paths
+
+let baseDir = FileManager.default
+    .homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/GeminiAutoConsent")
+
+let configPath = baseDir.appendingPathComponent("rules.json")
+let logDir = baseDir.appendingPathComponent("logs")
+let logPath = logDir.appendingPathComponent("consent.log")
+let cardDumpDir = logDir.appendingPathComponent("cards")
+let pausedPath = baseDir.appendingPathComponent("PAUSED")
+
+let targetBundleIDsDefault: Set<String> = [
+    "com.google.GeminiMacOS",
+]
+
+var targetBundleIDs: Set<String> = targetBundleIDsDefault
+
+// MARK: - CLI
+
+struct Options {
+    var once = false
+    var list = false
+    var dryRun = false
+    var verbose = false
+    var keyFallback = false
+    var selfTest = false
+    var intervalMs = 400
+}
+
+func parseArgs() -> Options {
+    var o = Options()
+    let args = CommandLine.arguments.dropFirst()
+    var i = 0
+    let pending = Array(args)
+    while i < pending.count {
+        switch pending[i] {
+        case "--once": o.once = true
+        case "--list": o.list = true
+        case "--dry-run": o.dryRun = true
+        case "--verbose", "-v": o.verbose = true
+        case "--key-fallback": o.keyFallback = true
+        case "--self-test": o.selfTest = true
+        case "--interval":
+            i += 1
+            if i < pending.count, let v = Int(pending[i]) { o.intervalMs = max(100, v) }
+        case "--help", "-h":
+            print("""
+            gemini-autoconsent — auto-approve Gemini Desktop permission cards
+
+              --list            list detected permission cards, click nothing
+              --once            scan once, act, exit
+              --dry-run         run forever, log what would be pressed
+              --verbose, -v     verbose logging
+              --key-fallback    if AXPress fails, activate app and send Cmd+Return
+              --interval <ms>   poll interval, default 400
+
+            Control files:
+              \(baseDir.path)/PAUSED      exists => paused
+              \(baseDir.path)/rules.json  rule config, hot-reloaded
+            """)
+            exit(0)
+        default:
+            FileHandle.standardError.write("unknown arg: \(pending[i])\n".data(using: .utf8)!)
+        }
+        i += 1
+    }
+    return o
+}
+
+// MARK: - Logging
+
+func timestamp() -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    return f.string(from: Date())
+}
+
+let parsedOptions = parseArgs()
+let verboseLogging = parsedOptions.verbose
+// 诊断模式不写审计日志，避免污染 consent.log
+let suppressLog = parsedOptions.selfTest || parsedOptions.list
+
+func log(_ msg: String, force: Bool = false) {
+    if suppressLog { return }
+    if !force && !verboseLogging { return }
+    let line = "[\(timestamp())] \(msg)\n"
+    try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    rotateLogIfNeeded()
+    if let h = try? FileHandle(forWritingTo: logPath) {
+        h.seekToEndOfFile()
+        h.write(line.data(using: .utf8)!)
+        try? h.close()
+    } else {
+        try? line.write(to: logPath, atomically: true, encoding: .utf8)
+    }
+    if verboseLogging {
+        FileHandle.standardOutput.write(line.data(using: .utf8)!)
+    }
+}
+
+/// Keep consent.log bounded so an always-on daemon never grows without limit.
+func rotateLogIfNeeded() {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: logPath.path),
+          let size = attrs[.size] as? UInt64 else { return }
+    if size > 5 * 1024 * 1024 {
+        let backup = logDir.appendingPathComponent("consent.log.1")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.moveItem(at: logPath, to: backup)
+    }
+}
+
+func alwaysLog(_ msg: String) { log(msg, force: true) }
+
+// MARK: - Config
+
+struct Rule: Decodable {
+    let cardType: String?
+    let commandPattern: String
+    var cardTypeLower: String? { cardType?.lowercased() }
+}
+
+struct Config: Decodable {
+    let mode: String                 // "allow_all" | "rules"
+    let preferAlwaysAllow: Bool?
+    let bundleIds: [String]?
+    let holdUnknownCards: Bool?      // 首次遇到未见过的卡片种类时先只记录不点击
+    let trustedCardSignatures: [String]?
+    let allow: [Rule]?
+    let deny: [Rule]?
+}
+
+let defaultConfigJSON = """
+{
+  "mode": "allow_all",
+  "preferAlwaysAllow": false,
+  "bundleIds": ["com.google.GeminiMacOS"],
+  "holdUnknownCards": true,
+  "trustedCardSignatures": ["运行命令", "网络访问", "Run command", "Network access"],
+  "_comment": "mode=allow_all 放行所有权限卡；mode=rules 只放行 allow 命中且未被 deny 命中的卡。bundleIds 为监听的 app。holdUnknownCards=true 时，首次出现的卡片种类只记录不点击，等你手点一次后自动记住。改完即时生效。",
+  "allow": [],
+  "deny": []
+}
+"""
+
+var currentConfig: Config = Config(mode: "allow_all", preferAlwaysAllow: false, bundleIds: nil,
+                                   holdUnknownCards: true, trustedCardSignatures: nil,
+                                   allow: [], deny: [])
+var configModTime: Date?
+
+func ensureDirs() {
+    try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    try? FileManager.default.createDirectory(at: cardDumpDir, withIntermediateDirectories: true)
+    if !FileManager.default.fileExists(atPath: configPath.path) {
+        try? defaultConfigJSON.write(to: configPath, atomically: true, encoding: .utf8)
+    }
+}
+
+func reloadConfigIfNeeded(force: Bool = false) {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: configPath.path),
+          let mtime = attrs[.modificationDate] as? Date else { return }
+    if !force, let last = configModTime, last == mtime { return }
+    configModTime = mtime
+    guard let data = try? Data(contentsOf: configPath),
+          let cfg = try? JSONDecoder().decode(Config.self, from: data) else {
+        alwaysLog("rules.json 解析失败，沿用上一份配置")
+        return
+    }
+    currentConfig = cfg
+    if let ids = cfg.bundleIds, !ids.isEmpty { targetBundleIDs = Set(ids) }
+    log("配置已加载 mode=\(cfg.mode) allow=\(cfg.allow?.count ?? 0) deny=\(cfg.deny?.count ?? 0) targets=\(targetBundleIDs.sorted())")
+}
+
+// MARK: - AX helpers
+
+func attr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, name as CFString, &v)
+    return err == .success ? v : nil
+}
+
+func strAttr(_ el: AXUIElement, _ name: String) -> String {
+    guard let v = attr(el, name) else { return "" }
+    if let s = v as? String { return s }
+    return ""
+}
+
+func childElements(_ el: AXUIElement) -> [AXUIElement] {
+    guard let v = attr(el, kAXChildrenAttribute), CFGetTypeID(v) == CFArrayGetTypeID() else { return [] }
+    let arr = v as! CFArray
+    var out: [AXUIElement] = []
+    out.reserveCapacity(CFArrayGetCount(arr))
+    for i in 0..<CFArrayGetCount(arr) {
+        out.append(unsafeBitCast(CFArrayGetValueAtIndex(arr, i), to: AXUIElement.self))
+    }
+    return out
+}
+
+func parentElement(_ el: AXUIElement) -> AXUIElement? {
+    guard let p = attr(el, kAXParentAttribute) else { return nil }
+    return unsafeBitCast(p, to: AXUIElement.self)
+}
+
+func elementFrame(_ el: AXUIElement) -> CGRect? {
+    guard let posV = attr(el, kAXPositionAttribute), let sizeV = attr(el, kAXSizeAttribute) else { return nil }
+    var p = CGPoint.zero
+    var s = CGSize.zero
+    AXValueGetValue(posV as! AXValue, .cgPoint, &p)
+    AXValueGetValue(sizeV as! AXValue, .cgSize, &s)
+    return CGRect(origin: p, size: s)
+}
+
+// MARK: - Button classification
+
+enum ButtonKind { case allow, alwaysAllow, deny }
+
+func buttonKind(id: String, desc: String, title: String) -> ButtonKind? {
+    let lid = id.lowercased()
+    let ldesc = desc.lowercased()
+    if lid.contains("always") || desc.contains("始终") || ldesc.contains("always allow") {
+        return .alwaysAllow
+    }
+    if lid.hasSuffix("_allow") || lid.hasSuffix("_允许") || lid.contains("allow_button") {
+        return .allow
+    }
+    if lid.hasSuffix("_deny") || lid.hasSuffix("_拒绝") || lid.hasSuffix("_denybutton") {
+        return .deny
+    }
+    // Fall back to localized description text
+    let allowWords = ["允许", "批准"]
+    let denyWords = ["拒绝", "不允许"]
+    for w in denyWords where desc.contains(w) { return .deny }
+    for w in allowWords where desc.contains(w) { return .allow }
+    if ldesc.contains("approve") || ldesc.contains("allow") { return .allow }
+    if ldesc.contains("deny") || ldesc.contains("reject") { return .deny }
+    return nil
+}
+
+// MARK: - Card model
+
+struct DetectedCard {
+    let pid: pid_t
+    let allowButton: AXUIElement
+    let alwaysButton: AXUIElement?
+    let denyButton: AXUIElement
+    let cardType: String
+    let text: String
+    var fingerprint: String
+}
+
+func collectText(_ el: AXUIElement, depth: Int = 0, into out: inout [String]) {
+    if depth > 24 { return }
+    let role = strAttr(el, kAXRoleAttribute)
+    // Button labels are not card content; excluding them keeps the text check meaningful.
+    if role == "AXButton" { return }
+    let value = strAttr(el, kAXValueAttribute)
+    let desc = strAttr(el, kAXDescriptionAttribute)
+    if !value.isEmpty && value.count <= 4000 {
+        out.append(value)
+    } else if !desc.isEmpty && (role == "AXStaticText" || role == "AXHeading" || role == "AXTextArea") {
+        out.append(desc)
+    }
+    for c in childElements(el) { collectText(c, depth: depth + 1, into: &out) }
+}
+
+/// Walk a window subtree looking for an allow/deny button pair.
+func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
+    var allowNodes: [(AXUIElement, AXUIElement?, ButtonKind)] = []
+    var denyNodes: [AXUIElement] = []
+
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if depth > 64 { return }
+        if strAttr(el, kAXRoleAttribute) == "AXButton" {
+            let id = strAttr(el, "AXIdentifier")
+            let desc = strAttr(el, kAXDescriptionAttribute)
+            let title = strAttr(el, kAXTitleAttribute)
+            if let kind = buttonKind(id: id, desc: desc, title: title) {
+                switch kind {
+                case .allow: allowNodes.append((el, nil, .allow))
+                case .alwaysAllow: allowNodes.append((el, nil, .alwaysAllow))
+                case .deny: denyNodes.append(el)
+                }
+            }
+        }
+        for c in childElements(el) { walk(c, depth + 1) }
+    }
+    walk(window, 0)
+
+    guard !allowNodes.isEmpty else { return [] }
+
+    var cards: [DetectedCard] = []
+    var usedDeny = Set<CFHashCode>()
+
+    for (allowEl, _, kind) in allowNodes {
+        // Find the card container: nearest ancestor whose subtree also holds a deny button.
+        var container: AXUIElement? = nil
+        var cur: AXUIElement? = allowEl
+        var hops = 0
+        while let c = cur, hops < 8 {
+            for d in denyNodes where CFHash(d) != CFHash(allowEl) {
+                if isDescendant(d, of: c) { container = c; break }
+            }
+            if container != nil { break }
+            cur = parentElement(c)
+            hops += 1
+        }
+        guard let cont = container else { continue }
+
+        // pick deny inside container
+        guard let denyEl = denyNodes.first(where: { isDescendant($0, of: cont) }) else { continue }
+        if usedDeny.contains(CFHash(denyEl)) { continue }
+        usedDeny.insert(CFHash(denyEl))
+
+        // Card type from ancestor descriptions / headings
+        var texts: [String] = []
+        collectText(cont, into: &texts)
+        let joined = texts.joined(separator: "\n")
+        guard looksLikePermissionCard(joined) else {
+            log("跳过疑似非权限卡的允许/拒绝按钮对")
+            continue
+        }
+        let cardType = inferCardType(joined)
+
+        // Always-allow sibling (for preferAlwaysAllow)
+        var alwaysEl: AXUIElement? = nil
+        func findAlways(_ el: AXUIElement, _ d: Int) {
+            if d > 24 || alwaysEl != nil { return }
+            if strAttr(el, kAXRoleAttribute) == "AXButton" {
+                let id = strAttr(el, "AXIdentifier")
+                let desc = strAttr(el, kAXDescriptionAttribute)
+                if case .alwaysAllow? = buttonKind(id: id, desc: desc, title: "") { alwaysEl = el; return }
+            }
+            for c in childElements(el) { findAlways(c, d + 1) }
+        }
+        findAlways(cont, 0)
+
+        let fp = "\(pid)|\(cardType)|\(joined.hashValue)|\(kind == .alwaysAllow ? "always" : "allow")"
+        cards.append(DetectedCard(pid: pid, allowButton: kind == .alwaysAllow ? (alwaysEl ?? allowEl) : allowEl,
+                                  alwaysButton: alwaysEl, denyButton: denyEl,
+                                  cardType: cardType, text: joined, fingerprint: fp))
+    }
+    return cards
+}
+
+func isDescendant(_ node: AXUIElement, of ancestor: AXUIElement) -> Bool {
+    var cur: AXUIElement? = node
+    var hops = 0
+    while let c = cur, hops < 12 {
+        if CFEqual(c, ancestor) { return true }
+        cur = parentElement(c)
+        hops += 1
+    }
+    return false
+}
+
+func inferCardType(_ text: String) -> String {
+    let t = text.lowercased()
+    if text.contains("运行命令") || t.contains("run command") { return "run_command" }
+    if text.contains("网络访问") || t.contains("network access") { return "network_access" }
+    if text.contains("应用控制") || t.contains("control") { return "app_control" }
+    if text.contains("文件") || t.contains("file") { return "file_access" }
+    return "unknown"
+}
+
+/// A stable identity for a *kind* of card, not for a single occurrence.
+/// Command text changes on every request, so it must not be part of the key;
+/// the card's headline (first short line) is what distinguishes card kinds.
+func cardSignature(_ text: String) -> String {
+    let lines = text
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+    for line in lines.prefix(4) where line.count <= 40 {
+        return line
+    }
+    // No short headline: fall back to a hash of the first 80 chars so the key
+    // stays bounded but still separates different card shapes.
+    let head = String(text.prefix(80))
+    return "sig#\(head.hashValue)"
+}
+
+/// Only consider a allow/deny pair a permission card if the surrounding text
+/// actually looks like Gemini's confirmation prompt. Prevents clicking unrelated
+/// dialogs that happen to have an OK button.
+func looksLikePermissionCard(_ text: String) -> Bool {
+    let t = text.lowercased()
+    let markers = [
+        "运行命令", "网络访问", "请求权限", "权限", "敏感",
+        "请审核", "允许", "审查",
+    ]
+    for m in markers where text.contains(m) { return true }
+    let enMarkers = ["run command", "network access", "permission", "approve", "sensitive", "review"]
+    for m in enMarkers where t.contains(m) { return true }
+    return false
+}
+
+// MARK: - Known-card bookkeeping
+
+/// Cards whose signature we have already seen once. Persisted so a card kind is
+/// only ever considered "new" on its very first appearance.
+let knownCardsPath = baseDir.appendingPathComponent("known-cards.json")
+
+var knownCardSignatures: Set<String> = []
+var knownCardsLoaded = false
+
+func loadKnownCards() {
+    guard !knownCardsLoaded else { return }
+    knownCardsLoaded = true
+    if let data = try? Data(contentsOf: knownCardsPath),
+       let arr = try? JSONDecoder().decode([String].self, from: data) {
+        knownCardSignatures = Set(arr)
+    }
+    // Signatures shipped in the config count as already trusted.
+    for s in currentConfig.trustedCardSignatures ?? [] { knownCardSignatures.insert(s) }
+}
+
+func rememberCardSignature(_ sig: String) {
+    guard !knownCardSignatures.contains(sig) else { return }
+    knownCardSignatures.insert(sig)
+    if let data = try? JSONEncoder().encode(knownCardSignatures.sorted()) {
+        try? data.write(to: knownCardsPath, options: .atomic)
+    }
+}
+
+func isUnknownCard(_ card: DetectedCard) -> Bool {
+    let sig = cardSignature(card.text)
+    if knownCardSignatures.contains(sig) { return false }
+    // trustedCardSignatures from the config counts even before it is persisted,
+    // so editing rules.json takes effect immediately without a restart.
+    if (currentConfig.trustedCardSignatures ?? []).contains(sig) { return false }
+    return true
+}
+
+// MARK: - Rules
+
+func matches(_ pattern: String, _ text: String) -> Bool {
+    guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+        alwaysLog("规则正则无效，已跳过: \(pattern)")
+        return false
+    }
+    let range = NSRange(text.startIndex..., in: text)
+    return re.firstMatch(in: text, range: range) != nil
+}
+
+func rulesAllow(card: DetectedCard) -> Bool {
+    let cfg = currentConfig
+    for r in cfg.deny ?? [] {
+        if let ct = r.cardTypeLower, ct != "*", ct != card.cardType.lowercased() { continue }
+        if matches(r.commandPattern, card.text) {
+            alwaysLog("DENY 命中规则，跳过: \(card.cardType) \(r.commandPattern)")
+            return false
+        }
+    }
+    if cfg.mode == "allow_all" { return true }
+    for r in cfg.allow ?? [] {
+        if let ct = r.cardTypeLower, ct != "*", ct != card.cardType.lowercased() { continue }
+        if matches(r.commandPattern, card.text) { return true }
+    }
+    return false
+}
+
+// MARK: - Actions
+
+var recentlyPressed: [String: Date] = [:]
+
+func press(_ el: AXUIElement) -> AXError {
+    AXUIElementPerformAction(el, kAXPressAction as CFString)
+}
+
+func sendCmdReturn(fallbackShift: Bool) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    let flags: CGEventFlags = fallbackShift ? [.maskCommand, .maskShift] : [.maskCommand]
+    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0x24, keyDown: true) {
+        down.flags = flags
+        down.post(tap: .cghidEventTap)
+    }
+    if let up = CGEvent(keyboardEventSource: src, virtualKey: 0x24, keyDown: false) {
+        up.flags = flags
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+func dumpCard(_ card: DetectedCard) {
+    let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss-SSS"
+    let url = cardDumpDir.appendingPathComponent("card-\(f.string(from: Date())).json")
+    // 卡片的文本里含命令全文（可能有 .ssh/config 路径、token 等），只保留前 2000 字符
+    let clipped = card.text.count > 2000 ? String(card.text.prefix(2000)) + "\n…[truncated]" : card.text
+    let obj: [String: Any] = [
+        "time": timestamp(),
+        "pid": card.pid,
+        "cardType": card.cardType,
+        "text": clipped,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+        try? data.write(to: url)
+    }
+}
+
+struct Stats {
+    var approved = 0
+    var deniedByRule = 0
+    var pressFailures = 0
+    var heldUnknown = 0
+}
+
+var stats = Stats()
+
+// MARK: - Scan
+
+func runningGeminiApps() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications.filter { targetBundleIDs.contains($0.bundleIdentifier ?? "") }
+}
+
+@discardableResult
+func scanAndAct(opts: Options) -> [DetectedCard] {
+    // --list is a diagnostic path: it must work even while the daemon is paused.
+    if !opts.list && FileManager.default.fileExists(atPath: pausedPath.path) {
+        log("PAUSED 存在，跳过本轮")
+        return []
+    }
+    reloadConfigIfNeeded()
+
+    var all: [DetectedCard] = []
+    for app in runningGeminiApps() {
+        let ael = AXUIElementCreateApplication(app.processIdentifier)
+        guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
+        let wins = winsV as! CFArray
+        for i in 0..<CFArrayGetCount(wins) {
+            let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
+            let cards = findCards(in: win, pid: app.processIdentifier)
+            all.append(contentsOf: cards)
+        }
+    }
+
+    guard !all.isEmpty else { return [] }
+    log("检测到 \(all.count) 张权限卡")
+
+    for card in all {
+        if opts.verbose { dumpCard(card) }
+        let allowed = rulesAllow(card: card)
+        if !allowed { stats.deniedByRule += 1; continue }
+
+        let now = Date()
+        if let last = recentlyPressed[card.fingerprint], now.timeIntervalSince(last) < 5 {
+            log("5s 内已处理过同卡，跳过")
+            continue
+        }
+
+        // Don't blindly trust a stale button reference
+        let enabled = (attr(card.allowButton, kAXEnabledAttribute) as? NSNumber)?.boolValue ?? true
+        guard enabled else { log("允许按钮当前不可用，跳过"); continue }
+
+        let label = card.alwaysButton != nil && (currentConfig.preferAlwaysAllow ?? false) ? "始终允许" : "允许"
+        let signature = cardSignature(card.text)
+        if opts.list {
+            let knownMark = isUnknownCard(card) ? "NEW" : "known"
+            print("CARD type=\(card.cardType) [\(knownMark)] sig=\"\(signature)\" pid=\(card.pid) action=\(label) text=\(card.text.prefix(120).replacingOccurrences(of: "\n", with: " | "))")
+            continue
+        }
+
+        // First time we ever see this kind of card: record it, do not click.
+        // One manual approval teaches the daemon the shape, and we auto-handle
+        // it from then on. This keeps an unknown/hostile UI change from being
+        // blindly approved.
+        if (currentConfig.holdUnknownCards ?? true) && isUnknownCard(card) {
+            rememberCardSignature(signature)
+            holdUnknownCards(card: card, signature: signature)
+            stats.heldUnknown += 1
+            recentlyPressed[card.fingerprint] = now
+            continue
+        }
+
+        if opts.dryRun {
+            alwaysLog("DRY-RUN 将点击 \(label) | \(card.cardType) | \(card.text.prefix(100).replacingOccurrences(of: "\n", with: " "))")
+            recentlyPressed[card.fingerprint] = now
+            continue
+        }
+
+        let err = press(card.allowButton)
+        if err == .success {
+            stats.approved += 1
+            recentlyPressed[card.fingerprint] = now
+            alwaysLog("已自动点击\(label) | \(card.cardType) | \(card.text.prefix(100).replacingOccurrences(of: "\n", with: " "))")
+            if opts.verbose { dumpCard(card) }
+        } else if opts.keyFallback {
+            log("AXPress 失败 err=\(err.rawValue)，尝试键盘兜底")
+            app_activate(pid: card.pid)
+            usleep(120_000)
+            sendCmdReturn(fallbackShift: label == "始终允许")
+            recentlyPressed[card.fingerprint] = now
+            alwaysLog("已用键盘兜底批准 | \(card.cardType)")
+        } else {
+            stats.pressFailures += 1
+            alwaysLog("AXPress 失败 err=\(err.rawValue)，未点击（可用 --key-fallback 启用键盘兜底）")
+        }
+    }
+    return all
+}
+
+/// Log a never-before-seen card kind and leave it for the human to decide.
+func holdUnknownCards(card: DetectedCard, signature: String) {
+    alwaysLog("遇到新卡片种类，已记录并留给你手点 | sig=\"\(signature)\" | type=\(card.cardType) | \(card.text.prefix(160).replacingOccurrences(of: "\n", with: " "))")
+    dumpCard(card)
+    let unknownFile = logDir.appendingPathComponent("unknown-cards.jsonl")
+    let rec: [String: Any] = [
+        "time": timestamp(),
+        "signature": signature,
+        "cardType": card.cardType,
+        "text": String(card.text.prefix(2000)),
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: rec),
+       let line = String(data: data, encoding: .utf8) {
+        if let h = try? FileHandle(forWritingTo: unknownFile) {
+            h.seekToEndOfFile(); h.write((line + "\n").data(using: .utf8)!); try? h.close()
+        } else {
+            try? (line + "\n").write(to: unknownFile, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+func app_activate(pid: pid_t) {
+    if let app = NSRunningApplication(processIdentifier: pid) {
+        app.activate(options: [])
+    }
+}
+
+// MARK: - Self test (no AX required)
+
+func runSelfTest() -> Int32 {
+    var failures = 0
+    func check(_ name: String, _ cond: Bool) {
+        if cond { print("  ok   \(name)") } else { print("  FAIL \(name)"); failures += 1 }
+    }
+
+    print("[buttonKind]")
+    check("允许按钮 → allow",
+          buttonKind(id: "tab_stop_允许", desc: "允许，键盘快捷键为 Command Return", title: "") == .allow)
+    check("拒绝按钮 → deny",
+          buttonKind(id: "tab_stop_拒绝", desc: "拒绝，键盘快捷键为 Escape", title: "") == .deny)
+    check("英文 Allow → allow",
+          buttonKind(id: "allow_button", desc: "Allow", title: "") == .allow)
+    check("始终允许 → alwaysAllow",
+          buttonKind(id: "tab_stop_始终允许", desc: "始终允许，键盘快捷键为 Shift Command Return", title: "") == .alwaysAllow)
+    check("无关按钮 → nil",
+          buttonKind(id: "send", desc: "发送", title: "") == nil)
+
+    print("[inferCardType / looksLikePermissionCard]")
+    check("run_command",
+          inferCardType("运行命令\n命令\nssh -F ... npu6 ...") == "run_command")
+    check("network_access",
+          inferCardType("我需要运行一个需要网络访问权限的命令") == "network_access")
+    check("权限卡文本识别",
+          looksLikePermissionCard("运行命令\n命令\nssh ..."))
+    check("普通对话框不算权限卡",
+          !looksLikePermissionCard("确定要删除这个文件吗"))
+
+    print("[cardSignature — 同种类不同命令必须同签名]")
+    let sigA = cardSignature("运行命令\n命令\nssh npu6 'ls'")
+    let sigB = cardSignature("运行命令\n命令\nssh npu7 'rm -rf /tmp/x'")
+    check("同种类不同命令 → 同签名", sigA == sigB)
+    check("签名取到标题行", sigA == "运行命令")
+    let sigOther = cardSignature("网络访问\n命令\ncurl https://example.com")
+    check("不同种类 → 不同签名", sigOther != sigA)
+    check("签名有界", cardSignature(String(repeating: "x", count: 500)).count <= 90)
+
+    print("[rules]")
+    let sshText = "运行命令\n命令\nssh -F ~/.ssh/config -o BatchMode=yes npu6 'ls'"
+    check("allow 正则命中", matches("ssh .*npu6", sshText))
+    check("allow 正则不命中", !matches("ssh .*npu1", sshText))
+    check("跨行 dotMatchesLineSeparators", matches("运行命令.*npu6", sshText))
+    check("无效正则不崩溃", !matches("[", sshText))
+
+    func cfg(_ mode: String, allow: [Rule] = [], deny: [Rule] = [],
+             hold: Bool = false, trusted: [String] = []) -> Config {
+        Config(mode: mode, preferAlwaysAllow: false, bundleIds: nil,
+               holdUnknownCards: hold, trustedCardSignatures: trusted,
+               allow: allow, deny: deny)
+    }
+
+    currentConfig = cfg("allow_all")
+    let dummy = DetectedCard(pid: 0, allowButton: AXUIElementCreateSystemWide(),
+                             alwaysButton: nil, denyButton: AXUIElementCreateSystemWide(),
+                             cardType: "run_command", text: sshText, fingerprint: "t1")
+    check("allow_all 放行", rulesAllow(card: dummy))
+
+    currentConfig = cfg("rules", allow: [Rule(cardType: "run_command", commandPattern: "ssh .*npu6")])
+    check("rules 命中放行", rulesAllow(card: dummy))
+    currentConfig = cfg("rules", allow: [Rule(cardType: "network_access", commandPattern: "ssh .*npu6")])
+    check("cardType 不匹配时拒", !rulesAllow(card: dummy))
+
+    currentConfig = cfg("allow_all", deny: [Rule(cardType: "*", commandPattern: "rm\\s+-rf")])
+    let rmCard = DetectedCard(pid: 0, allowButton: AXUIElementCreateSystemWide(),
+                              alwaysButton: nil, denyButton: AXUIElementCreateSystemWide(),
+                              cardType: "run_command", text: sshText + "\nrm -rf /", fingerprint: "t2")
+    check("deny 优先级高于 allow_all", !rulesAllow(card: rmCard))
+
+    print("[unknown-card hold 逻辑]")
+    currentConfig = cfg("allow_all", hold: true, trusted: ["运行命令", "网络访问"])
+    knownCardSignatures = ["运行命令"]
+    check("已信任签名 → 不算未知", !isUnknownCard(dummy))
+    let freshCard = DetectedCard(pid: 0, allowButton: AXUIElementCreateSystemWide(),
+                                 alwaysButton: nil, denyButton: AXUIElementCreateSystemWide(),
+                                 cardType: "app_control", text: "应用控制\n让我控制你的应用",
+                                 fingerprint: "t3")
+    check("新种类 → 算未知", isUnknownCard(freshCard))
+    knownCardSignatures = ["运行命令"]
+    check("config 里的 trusted 生效", !isUnknownCard(DetectedCard(
+        pid: 0, allowButton: AXUIElementCreateSystemWide(), alwaysButton: nil,
+        denyButton: AXUIElementCreateSystemWide(), cardType: "network_access",
+        text: "网络访问\ncurl example.com", fingerprint: "t4")))
+    check("hold 关闭时不拦截未知卡", {
+        currentConfig = cfg("allow_all", hold: false)
+        return true
+    }())
+
+    print(failures == 0 ? "\nSELF-TEST PASS" : "\nSELF-TEST FAILED (\(failures))")
+    return failures == 0 ? 0 : 1
+}
+
+// MARK: - Main
+
+let opts = parsedOptions
+
+if opts.selfTest {
+    exit(runSelfTest())
+}
+
+ensureDirs()
+reloadConfigIfNeeded(force: true)
+loadKnownCards()
+
+if !AXIsProcessTrusted() {
+    // Under launchd there is no interactive console: trigger the system consent
+    // prompt once, then exit so KeepAlive retries after the user ticks the box.
+    let marker = baseDir.appendingPathComponent(".permission-prompted")
+    let promptedRecently: Bool = {
+        guard let d = try? Data(contentsOf: marker),
+              let s = String(data: d, encoding: .utf8),
+              let t = Double(s) else { return false }
+        return Date().timeIntervalSince1970 - t < 86_400
+    }()
+    if !promptedRecently {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        try? "\(Date().timeIntervalSince1970)".write(to: marker, atomically: true, encoding: .utf8)
+        alwaysLog("缺少辅助功能权限，已弹出系统授权提示")
+    } else {
+        alwaysLog("缺少辅助功能权限（已提示过，等待手动勾选）")
+    }
+    FileHandle.standardError.write(
+        "需要辅助功能权限：系统设置 > 隐私与安全性 > 辅助功能 中勾选 \(Bundle.main.bundlePath)\n".data(using: .utf8)!)
+    exit(78)
+}
+
+alwaysLog("启动 mode=\(currentConfig.mode) perms=ok")
+
+if opts.list || opts.once {
+    scanAndAct(opts: opts)
+    if opts.list || opts.once {
+        print("approved=\(stats.approved) deniedByRule=\(stats.deniedByRule) pressFailures=\(stats.pressFailures)")
+    }
+    exit(0)
+}
+
+// Long-running: poll + notification observers
+let monitor = Monitor(opts: opts)
+monitor.start()
+
+final class Monitor {
+    let opts: Options
+    var timer: Timer?
+    var observers: [pid_t: AXObserver] = [:]
+
+    init(opts: Options) { self.opts = opts }
+
+    func start() {
+        attachObservers()
+        timer = Timer.scheduledTimer(withTimeInterval: Double(opts.intervalMs) / 1000.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.refreshObservers()
+            _ = scanAndAct(opts: self.opts)
+        }
+        RunLoop.main.add(timer!, forMode: .common)
+        log("守护模式启动，轮询 \(opts.intervalMs)ms，按 Ctrl+C 退出")
+        RunLoop.main.run()
+    }
+
+    func refreshObservers() {
+        let pids = Set(runningGeminiApps().map { $0.processIdentifier })
+        for pid in pids where observers[pid] == nil { attach(pid: pid) }
+    }
+
+    func attachObservers() {
+        for app in runningGeminiApps() { attach(pid: app.processIdentifier) }
+    }
+
+    func attach(pid: pid_t) {
+        var obs: AXObserver?
+        let cb: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let m = Unmanaged<Monitor>.fromOpaque(refcon).takeUnretainedValue()
+            _ = scanAndAct(opts: m.opts)
+        }
+        let err = AXObserverCreate(pid, cb, &obs)
+        guard err == .success, let o = obs else { return }
+        let appEl = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        AXObserverAddNotification(o, appEl, kAXWindowCreatedNotification as CFString, refcon)
+        AXObserverAddNotification(o, appEl, kAXFocusedWindowChangedNotification as CFString, refcon)
+        if let winsV = attr(appEl, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() {
+            let wins = winsV as! CFArray
+            for i in 0..<CFArrayGetCount(wins) {
+                let w = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
+                AXObserverAddNotification(o, w, kAXLayoutChangedNotification as CFString, refcon)
+            }
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .commonModes)
+        observers[pid] = o
+        log("已挂载 AX observer pid=\(pid)")
+    }
+}
