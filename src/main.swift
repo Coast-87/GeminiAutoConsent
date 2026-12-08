@@ -301,19 +301,28 @@ func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
     var usedDeny = Set<CFHashCode>()
 
     for (allowEl, _, kind) in allowNodes {
-        // Find the card container: nearest ancestor whose subtree also holds a deny button.
+        // Locate the card container by structure, not by climbing until a deny
+        // button shows up in the subtree.
+        //
+        // Gemini renders each confirmation card as an AXGroup whose AXDescription
+        // is the card headline ("运行命令" / "网络访问"). That group is the card
+        // and nothing more. Climbing further reaches the chat row, which also
+        // holds previous turns — its text changes on every render, so a dedupe key
+        // derived from it never repeats, and the same question gets answered again
+        // and again. Each repeat press makes Gemini re-run the step and emit
+        // another file, which is exactly the burst of Save panels observed.
         var container: AXUIElement? = nil
         var cur: AXUIElement? = allowEl
-        var hops = 0
-        while let c = cur, hops < 8 {
-            for d in denyNodes where CFHash(d) != CFHash(allowEl) {
-                if isDescendant(d, of: c) { container = c; break }
-            }
-            if container != nil { break }
-            cur = parentElement(c)
-            hops += 1
+        for _ in 0..<4 {
+            guard let c = parentElement(cur ?? allowEl) else { break }
+            cur = c
+            let desc = strAttr(c, kAXDescriptionAttribute)
+            if !desc.isEmpty && isCardHeadline(desc) { container = c; break }
         }
-        guard let cont = container else { continue }
+        guard let cont = container else {
+            log("跳过卡片：未找到以已知标题为描述的容器（结构未知）")
+            continue
+        }
 
         // pick deny inside container
         guard let denyEl = denyNodes.first(where: { isDescendant($0, of: cont) }) else { continue }
@@ -327,6 +336,24 @@ func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
         guard looksLikePermissionCard(joined) else {
             log("跳过疑似非权限卡的允许/拒绝按钮对")
             continue
+        }
+        // Structural sanity check. Two shapes get rejected here:
+        //   1. A card whose first line is a known headline (运行命令 / 网络访问 …)
+        //      is definitely a confirmation card.
+        //   2. An unknown-headline container is only accepted if it is small.
+        //      A confirmation card carries one prompt; an over-broad ancestor
+        //      carries whole turns of chat, and pressing a button inside it
+        //      means pressing something we cannot reason about.
+        let firstLine = joined
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? ""
+        let knownHeadline = firstLine.count <= 20 && isCardHeadline(firstLine)
+        if !knownHeadline {
+            guard joined.count <= 800, texts.count <= 12 else {
+                log("跳过候选卡片：首行不是已知卡片标题且范围过大 len=\(joined.count) lines=\(texts.count) first=[\(firstLine.prefix(30))]")
+                continue
+            }
         }
         let cardType = inferCardType(joined)
 
@@ -362,12 +389,35 @@ func isDescendant(_ node: AXUIElement, of ancestor: AXUIElement) -> Bool {
     return false
 }
 
+/// Headlines a real Gemini confirmation card can start with.
+/// Used to tell a genuine card container apart from an over-broad ancestor.
+func isCardHeadline(_ line: String) -> Bool {
+    let known = [
+        "运行命令", "网络访问", "应用控制", "文件访问", "请求权限", "权限",
+        "Run command", "Network access", "App control", "File access",
+        "Permission", "Allow access",
+    ]
+    for k in known where line.hasPrefix(k) { return true }
+    return false
+}
+
 func inferCardType(_ text: String) -> String {
     let t = text.lowercased()
+    // Match the headline (first line) first: the body of a "运行命令" card can
+    // contain the words "网络访问" in its disclaimer, which would otherwise
+    // misclassify the card.
+    let firstLine = text
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .first { !$0.isEmpty } ?? ""
+    let headline = firstLine.lowercased()
+    if headline.contains("运行命令") || headline.contains("run command") { return "run_command" }
+    if headline.contains("网络访问") || headline.contains("network access") { return "network_access" }
+    if headline.contains("应用控制") || headline.contains("app control") { return "app_control" }
+    if headline.contains("文件访问") || headline.contains("file access") { return "file_access" }
+    // Fall back to whole-text detection only when no headline matched.
     if text.contains("运行命令") || t.contains("run command") { return "run_command" }
     if text.contains("网络访问") || t.contains("network access") { return "network_access" }
-    if text.contains("应用控制") || t.contains("control") { return "app_control" }
-    if text.contains("文件") || t.contains("file") { return "file_access" }
     return "unknown"
 }
 
@@ -470,7 +520,44 @@ func rulesAllow(card: DetectedCard) -> Bool {
 
 // MARK: - Actions
 
-var recentlyPressed: [String: Date] = [:]
+/// Identity of one concrete card instance.
+///
+/// Deliberately based on the card's *content* (headline + command), not on the
+/// AXUIElement handle: Gemini re-renders the button element after every press, so
+/// an element-derived key differs on the next scan and the same pending question
+/// would be approved again. Content is what stays constant while a card waits.
+func cardIdentity(_ card: DetectedCard) -> String {
+    "\(card.pid):\(card.cardType):\(card.text)"
+}
+
+struct PressRecord {
+    let pressedAt: Date
+}
+
+var pressedCards: [String: PressRecord] = [:]
+var stuckCards: Set<String> = []
+
+/// Signatures we have already logged as held back, so a card left on screen is
+/// not re-logged on every 400ms scan.
+var heldLoggedSigs: Set<String> = []
+
+/// A held card that is gone next scan means the user answered it by hand.
+var heldSignatures: [String: Date] = [:]
+
+/// Press counts per signature, used to break loops where the app re-renders a
+/// fresh button element for the same pending question after every press.
+var signaturePresses: [String: [Date]] = [:]
+
+/// pressedCards is keyed by an element hash that can be reused once an element
+/// is deallocated, so entries are expired rather than kept forever.
+func prunePressRecords(now: Date) {
+    let keep: TimeInterval = 600
+    pressedCards = pressedCards.filter { now.timeIntervalSince($0.value.pressedAt) < keep }
+    for (sig, dates) in signaturePresses {
+        let fresh = dates.filter { now.timeIntervalSince($0) < 60 }
+        if fresh.isEmpty { signaturePresses.removeValue(forKey: sig) } else { signaturePresses[sig] = fresh }
+    }
+}
 
 func press(_ el: AXUIElement) -> AXError {
     AXUIElementPerformAction(el, kAXPressAction as CFString)
@@ -541,6 +628,13 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         }
     }
 
+    // Cards that were held back and are no longer on screen were resolved by the
+    // user. That is our signal to trust the signature and auto-press next time.
+    // This must run even when no cards are visible — that is exactly the case
+    // where the user just answered the last one.
+    reconcileHeldCards(visible: all)
+    prunePressRecords(now: Date())
+
     guard !all.isEmpty else { return [] }
     log("检测到 \(all.count) 张权限卡")
 
@@ -550,8 +644,24 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         if !allowed { stats.deniedByRule += 1; continue }
 
         let now = Date()
-        if let last = recentlyPressed[card.fingerprint], now.timeIntervalSince(last) < 5 {
-            log("5s 内已处理过同卡，跳过")
+        let identity = cardIdentity(card)
+        let signature = cardSignature(card.text)
+
+        // Hard rule: one concrete card instance is pressed at most once, ever.
+        // No time window — the app re-renders the button after every press, so a
+        // time-based cooldown lets the same question be answered repeatedly and
+        // drives the agent into a loop (each press spawns another Save panel).
+        if pressedCards[identity] != nil {
+            continue
+        }
+        // Loop breaker for the case where the element identity itself changes on
+        // every render: cap presses of one card *kind* within a short window.
+        let recentPresses = (signaturePresses[signature] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        if recentPresses.count >= 3 {
+            if !stuckCards.contains(signature) {
+                stuckCards.insert(signature)
+                alwaysLog("同一类卡片 60 秒内已点 \(recentPresses.count) 次仍未消失，判定为卡死，暂停处理该类卡片并留给你手点 | sig=\"\(signature)\"")
+            }
             continue
         }
 
@@ -560,7 +670,6 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         guard enabled else { log("允许按钮当前不可用，跳过"); continue }
 
         let label = card.alwaysButton != nil && (currentConfig.preferAlwaysAllow ?? false) ? "始终允许" : "允许"
-        let signature = cardSignature(card.text)
         if opts.list {
             let knownMark = isUnknownCard(card) ? "NEW" : "known"
             print("CARD type=\(card.cardType) [\(knownMark)] sig=\"\(signature)\" pid=\(card.pid) action=\(label) text=\(card.text.prefix(120).replacingOccurrences(of: "\n", with: " | "))")
@@ -572,23 +681,28 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         // it from then on. This keeps an unknown/hostile UI change from being
         // blindly approved.
         if (currentConfig.holdUnknownCards ?? true) && isUnknownCard(card) {
-            rememberCardSignature(signature)
-            holdUnknownCards(card: card, signature: signature)
-            stats.heldUnknown += 1
-            recentlyPressed[card.fingerprint] = now
+            // Remember that we held this one; do NOT mark the signature trusted
+            // yet — that only happens once the user actually resolves it.
+            heldSignatures[signature] = now
+            if !heldLoggedSigs.contains(signature) {
+                heldLoggedSigs.insert(signature)
+                holdUnknownCards(card: card, signature: signature)
+                stats.heldUnknown += 1
+            }
             continue
         }
 
         if opts.dryRun {
             alwaysLog("DRY-RUN 将点击 \(label) | \(card.cardType) | \(card.text.prefix(100).replacingOccurrences(of: "\n", with: " "))")
-            recentlyPressed[card.fingerprint] = now
+            pressedCards[identity] = PressRecord(pressedAt: now)
             continue
         }
 
         let err = press(card.allowButton)
         if err == .success {
             stats.approved += 1
-            recentlyPressed[card.fingerprint] = now
+            pressedCards[identity] = PressRecord(pressedAt: now)
+            signaturePresses[signature, default: []].append(now)
             alwaysLog("已自动点击\(label) | \(card.cardType) | \(card.text.prefix(100).replacingOccurrences(of: "\n", with: " "))")
             if opts.verbose { dumpCard(card) }
         } else if opts.keyFallback {
@@ -596,7 +710,8 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
             app_activate(pid: card.pid)
             usleep(120_000)
             sendCmdReturn(fallbackShift: label == "始终允许")
-            recentlyPressed[card.fingerprint] = now
+            pressedCards[identity] = PressRecord(pressedAt: now)
+            signaturePresses[signature, default: []].append(now)
             alwaysLog("已用键盘兜底批准 | \(card.cardType)")
         } else {
             stats.pressFailures += 1
@@ -604,6 +719,21 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         }
     }
     return all
+}
+
+/// A held card that is gone next scan means the user answered it by hand.
+/// Only then do we add its signature to the trusted set.
+func reconcileHeldCards(visible: [DetectedCard]) {
+    guard !heldSignatures.isEmpty else { return }
+    let visibleSigs = Set(visible.map { cardSignature($0.text) })
+    for (sig, heldAt) in heldSignatures where !visibleSigs.contains(sig) {
+        // Ignore very recent holds: the card may simply not have been re-read yet.
+        guard Date().timeIntervalSince(heldAt) > 1.5 else { continue }
+        heldSignatures.removeValue(forKey: sig)
+        rememberCardSignature(sig)
+        heldLoggedSigs.remove(sig)
+        alwaysLog("你已手动处理卡片种类 sig=\"\(sig)\"，此后同类卡片将自动放行")
+    }
 }
 
 /// Log a never-before-seen card kind and leave it for the human to decide.
@@ -660,8 +790,16 @@ func runSelfTest() -> Int32 {
           inferCardType("我需要运行一个需要网络访问权限的命令") == "network_access")
     check("权限卡文本识别",
           looksLikePermissionCard("运行命令\n命令\nssh ..."))
+    check("卡片正文含'网络访问'不误判类型",
+          inferCardType("运行命令\n命令\ncurl x\n我需要运行一个需要网络访问权限的命令") == "run_command")
     check("普通对话框不算权限卡",
           !looksLikePermissionCard("确定要删除这个文件吗"))
+
+    print("[isCardHeadline — 区分真卡片与过宽容器]")
+    check("运行命令 是卡片标题", isCardHeadline("运行命令"))
+    check("网络访问 是卡片标题", isCardHeadline("网络访问"))
+    check("Run command 是卡片标题", isCardHeadline("Run command"))
+    check("任务计划不是卡片标题", !isCardHeadline("利用算子技能，优化第九题"))
 
     print("[cardSignature — 同种类不同命令必须同签名]")
     let sigA = cardSignature("运行命令\n命令\nssh npu6 'ls'")
