@@ -717,13 +717,21 @@ func userIdleSeconds() -> Double {
     return lowest == .greatestFiniteMagnitude ? 9999 : lowest
 }
 
-/// Remember the conversation the user was looking at, so we can switch back.
-var userConversationID: String?
-
 /// Rate limit: do not switch more often than this, and never switch the same
 /// conversation more than a couple of times in a row without user activity.
 var lastSwitchAt: Date = .distantPast
-var switchCounts: [String: Int] = [:]
+
+/// Per-conversation switch timestamps. Used to rate-limit *consecutive* switches
+/// without permanently blacklisting a conversation: an earlier version counted
+/// them and never reset, so after three switches that conversation was silently
+/// abandoned forever.
+var switchHistory: [String: [Date]] = [:]
+
+/// Minimum gap between two background switches, and the per-conversation burst
+/// limit. Keyed on recent window, not lifetime count.
+let switchMinGap: TimeInterval = 3
+let switchBurstWindow: TimeInterval = 120
+let switchBurstMax = 6
 
 /// Approve a pending card in a background conversation:
 /// click its sidebar row, wait for the card to render, press allow, switch back.
@@ -737,24 +745,44 @@ func approveBackgroundConversation(
     opts: Options
 ) -> Bool {
     let now = Date()
-    if now.timeIntervalSince(lastSwitchAt) < 20 { return false }
-    if (switchCounts[conv.identifier] ?? 0) >= 3 { return false }
+    if now.timeIntervalSince(lastSwitchAt) < switchMinGap { return false }
+
+    // Burst limit over a sliding window, so a busy conversation keeps working
+    // while a runaway loop still gets throttled.
+    let recent = (switchHistory[conv.identifier] ?? []).filter {
+        now.timeIntervalSince($0) < switchBurstWindow
+    }
+    switchHistory[conv.identifier] = recent
+    if recent.count >= switchBurstMax {
+        log("该会话 \(Int(switchBurstWindow))s 内已切换 \(recent.count) 次，暂时节流")
+        return false
+    }
 
     let idle = userIdleSeconds()
-    guard idle >= Double(opts.idleSeconds) else {
+    // idleSeconds == 0 disables the idle gate entirely: switch regardless of
+    // pointer activity. Any positive value keeps the "do not steal focus" guard.
+    if opts.idleSeconds > 0, idle < Double(opts.idleSeconds) {
         log("后台会话有卡，但用户未空闲（\(Int(idle))s < \(opts.idleSeconds)s），暂不切换")
         return false
     }
 
-    // Remember where the user was before we take over.
-    if userConversationID == nil {
-        userConversationID = sidebarConversations(in: window)
-            .first { $0.description.contains("进行中") }?.identifier
+    // Remember which conversation is in front right now. Read it fresh every
+    // time: a previously cached id may belong to a conversation the user has
+    // since left, and switching "back" to it would move them somewhere they
+    // never were.
+    let frontTitle = strAttr(window, kAXTitleAttribute)
+    let frontConv = sidebarConversations(in: window)
+        .first { frontTitle.contains($0.description.trimmingCharacters(in: CharacterSet(charactersIn: "“”"))) }
+    let previousConversation = frontConv?.identifier
+    if previousConversation == nil {
+        log("未能识别当前前台会话，切回将跳过")
     }
 
-    alwaysLog("后台会话需要注意：切换过去处理 | [\(conv.description.prefix(40))] idle=\(Int(idle))s")
+    let idleNote = opts.idleSeconds > 0 ? "idle=\(Int(idle))s" : "idle=off"
+    let fromNote = previousConversation == nil ? "front=?" : "front=\(frontTitle)"
+    alwaysLog("后台会话需要注意：切换过去处理 | [\(conv.description.prefix(30))] \(idleNote) \(fromNote)")
     lastSwitchAt = now
-    switchCounts[conv.identifier, default: 0] += 1
+    switchHistory[conv.identifier, default: []].append(now)
 
     // NOTE: AXPress on a sidebar conversation row can report a non-success code
     // while still switching the conversation, so the return value is not a
@@ -800,11 +828,27 @@ func approveBackgroundConversation(
         alwaysLog("切过去后未找到可批准卡片，可能是状态已变")
     }
 
-    // Switch back to where the user was.
-    if let back = userConversationID,
+    // Switch back to where the user was before we took over.
+    if let back = previousConversation,
        let row = sidebarConversations(in: window).first(where: { $0.identifier == back }) {
-        AXUIElementPerformAction(row.element, kAXPressAction as CFString)
-        alwaysLog("已切回原会话")
+        _ = AXUIElementPerformAction(row.element, kAXPressAction as CFString)
+        // The press result is unreliable; confirm via the window title.
+        var restored = false
+        for _ in 0..<20 {
+            usleep(100_000)
+            if strAttr(window, kAXTitleAttribute).contains(
+                row.description.trimmingCharacters(in: CharacterSet(charactersIn: "“”"))) {
+                restored = true
+                break
+            }
+        }
+        if restored {
+            alwaysLog("已切回原会话")
+        } else {
+            alwaysLog("切回原会话未确认成功，当前窗口=\(strAttr(window, kAXTitleAttribute))")
+        }
+    } else {
+        log("没有可切回的原会话记录")
     }
     return approved
 }
