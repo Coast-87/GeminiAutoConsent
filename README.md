@@ -192,6 +192,7 @@ bash scripts/diagnose.sh
 BIN="$HOME/Library/Application Support/GeminiAutoConsent/bin/gemini-autoconsent"
 
 $BIN --list           # 只列出当前检测到的卡，不点击
+$BIN --show-config    # 打印当前生效的配置（含热更新结果）
 $BIN --sessions       # 列出所有会话及其状态（只读）
 $BIN --watch-sessions # 被动记录会话状态变化，不点击
 $BIN --once           # 扫一次，处理完退出
@@ -263,7 +264,7 @@ conversations=16
 
 ## 配置
 
-配置文件：`~/Library/Application Support/GeminiAutoConsent/rules.json`，**改动即时生效**。
+配置文件：`~/Library/Application Support/GeminiAutoConsent/rules.json`，**改动即时生效**——包括把 `switchBackground` 从 `true` 改回 `false`，无需重启。用 `--show-config` 可确认当前生效值。
 
 ```json
 {

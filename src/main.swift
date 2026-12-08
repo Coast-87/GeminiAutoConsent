@@ -37,7 +37,8 @@ struct Options {
     var listSessions = false
     var watchSessions = false
     var watchSeconds = 120
-    var idleSeconds = 90
+    var showConfig = false
+    var idleSeconds = 0
     var intervalMs = 400
 }
 
@@ -56,6 +57,7 @@ func parseArgs() -> Options {
         case "--self-test": o.selfTest = true
         case "--switch-background": o.switchBackground = true
         case "--sessions": o.listSessions = true
+        case "--show-config": o.showConfig = true
         case "--watch-sessions": o.watchSessions = true
         case "--watch-seconds":
             i += 1
@@ -75,6 +77,7 @@ func parseArgs() -> Options {
               --dry-run         run forever, log what would be pressed
               --verbose, -v     verbose logging
               --key-fallback    if AXPress fails, activate app and send Cmd+Return
+              --show-config     print the resolved live configuration
               --sessions        list sidebar conversations and their status
               --watch-sessions  passively log conversation state transitions
                                 (never clicks anything)
@@ -170,7 +173,7 @@ let defaultConfigJSON = """
   "bundleIds": ["com.google.GeminiMacOS"],
   "holdUnknownCards": true,
   "switchBackground": false,
-  "idleSeconds": 90,
+  "idleSeconds": 0,
   "trustedCardSignatures": ["运行命令", "网络访问", "Run command", "Network access"],
   "_comment": "mode=allow_all 放行所有权限卡；mode=rules 只放行 allow 命中且未被 deny 命中的卡。bundleIds 为监听的 app。holdUnknownCards=true 时，首次出现的卡片种类只记录不点击，等你手点一次后自动记住。改完即时生效。",
   "allow": [],
@@ -817,8 +820,11 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
     if opts.switchBackground == false, currentConfig.switchBackground == true {
         // Config was edited to enable switching; honour it without a restart.
     }
+    // Read the live config every scan: flipping switchBackground in rules.json
+    // must start or stop switching without a restart.
     let effectiveSwitch = opts.switchBackground || (currentConfig.switchBackground ?? false)
     let effectiveIdle = currentConfig.idleSeconds ?? opts.idleSeconds
+    let switchMode = opts.switchBackground ? "cli" : (currentConfig.switchBackground == true ? "config" : "off")
 
     var all: [DetectedCard] = []
     for app in runningGeminiApps() {
@@ -851,7 +857,7 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
                 let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
                 let pending = sidebarConversations(in: win).filter { $0.needsAttention }
                 guard let conv = pending.first else { continue }
-                log("检测到 \(pending.count) 个后台会话处于需要注意状态")
+                log("检测到 \(pending.count) 个后台会话处于需要注意状态（切换来源=\(switchMode)）")
                 var switchOpts = opts
                 switchOpts.idleSeconds = effectiveIdle
                 _ = approveBackgroundConversation(conv, in: win, pid: app.processIdentifier, opts: switchOpts)
@@ -1025,6 +1031,19 @@ func runSelfTest() -> Int32 {
     check("Run command 是卡片标题", isCardHeadline("Run command"))
     check("任务计划不是卡片标题", !isCardHeadline("利用算子技能，优化第九题"))
 
+    print("[配置即时生效]")
+    let jsonA = #"{"mode":"allow_all","switchBackground":true,"idleSeconds":30}"#
+    let jsonB = #"{"mode":"allow_all","switchBackground":false,"idleSeconds":30}"#
+    let ca = try! JSONDecoder().decode(Config.self, from: Data(jsonA.utf8))
+    let cb = try! JSONDecoder().decode(Config.self, from: Data(jsonB.utf8))
+    check("switchBackground 可解析 true", ca.switchBackground == true)
+    check("switchBackground 可解析 false", cb.switchBackground == false)
+    check("两版配置确实不同", ca.switchBackground != cb.switchBackground)
+    check("idleSeconds 可解析", ca.idleSeconds == 30)
+    let jsonC = #"{"mode":"allow_all"}"#
+    let cc = try! JSONDecoder().decode(Config.self, from: Data(jsonC.utf8))
+    check("缺省字段为 nil（回退到 CLI 默认）", cc.switchBackground == nil && cc.idleSeconds == nil)
+
     print("[needs-attention 状态识别]")
     check("中文需要注意", isNeedsAttention("“第九题算子优化方案”，需要注意"))
     check("英文 Needs attention", isNeedsAttention("\"Task\", Needs attention"))
@@ -1143,6 +1162,19 @@ if opts.watchSessions {
     exit(0)
 }
 
+if opts.showConfig {
+    reloadConfigIfNeeded(force: true)
+    let liveSwitch = opts.switchBackground || (currentConfig.switchBackground ?? false)
+    let liveIdle = currentConfig.idleSeconds ?? opts.idleSeconds
+    print("config file : \(configPath.path)")
+    print("mode        : \(currentConfig.mode)")
+    print("switchBg    : \(liveSwitch)  (cli=\(opts.switchBackground) config=\(currentConfig.switchBackground ?? false))")
+    print("idleSeconds : \(liveIdle)")
+    print("holdUnknown : \(currentConfig.holdUnknownCards ?? true)")
+    print("bundleIds   : \((currentConfig.bundleIds ?? Array(targetBundleIDs)).joined(separator: ", "))")
+    exit(0)
+}
+
 if opts.listSessions {
     for app in runningGeminiApps() {
         let ael = AXUIElementCreateApplication(app.processIdentifier)
@@ -1184,13 +1216,14 @@ if !AXIsProcessTrusted() {
     exit(78)
 }
 
-// Config can turn background switching on without a command-line flag.
-if let cfgSwitch = currentConfig.switchBackground, cfgSwitch {
-    opts.switchBackground = true
+// Background switching is resolved fresh on every scan (see scanAndAct), so
+// editing rules.json takes effect immediately, including turning it back off.
+// A command-line --switch-background is a separate, sticky override.
+if opts.switchBackground {
+    alwaysLog("命令行已强制开启后台切换（--switch-background）")
 }
-if let cfgIdle = currentConfig.idleSeconds { opts.idleSeconds = cfgIdle }
 
-alwaysLog("启动 mode=\(currentConfig.mode) perms=ok switchBackground=\(opts.switchBackground) idle=\(opts.idleSeconds)s")
+alwaysLog("启动 mode=\(currentConfig.mode) perms=ok cliSwitch=\(opts.switchBackground) cfgSwitch=\(currentConfig.switchBackground ?? false) idle=\(currentConfig.idleSeconds ?? opts.idleSeconds)s")
 
 if opts.list || opts.once {
     scanAndAct(opts: opts)
