@@ -660,6 +660,29 @@ func isNeedsAttention(_ desc: String) -> Bool {
     return false
 }
 
+/// Extract the bare conversation title from a sidebar AXDescription.
+///
+/// Descriptions look like:
+///   “第九题算子优化方案”，进行中
+///   “用户界面重新设计方案”
+///   用户界面重新设计方案
+///   Skill 安装配置
+/// The window title is just "Gemini - <title>", so compare against the title
+/// with the surrounding quotes (and any trailing status) removed.
+func conversationTitle(_ description: String) -> String {
+    var t = description
+    if let open = t.firstIndex(of: "“") {
+        if let close = t[open...].firstIndex(of: "”") {
+            t = String(t[t.index(after: open)..<close])
+        } else {
+            t = String(t[t.index(after: open)...])
+        }
+    } else if let comma = t.firstIndex(where: { $0 == "，" || $0 == "," }) {
+        t = String(t[..<comma])
+    }
+    return t.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 struct SidebarConversation {
     let element: AXUIElement
     let identifier: String
@@ -772,7 +795,7 @@ func approveBackgroundConversation(
     // never were.
     let frontTitle = strAttr(window, kAXTitleAttribute)
     let frontConv = sidebarConversations(in: window)
-        .first { frontTitle.contains($0.description.trimmingCharacters(in: CharacterSet(charactersIn: "“”"))) }
+        .first { frontTitle.contains(conversationTitle($0.description)) }
     let previousConversation = frontConv?.identifier
     if previousConversation == nil {
         log("未能识别当前前台会话，切回将跳过")
@@ -836,8 +859,7 @@ func approveBackgroundConversation(
         var restored = false
         for _ in 0..<20 {
             usleep(100_000)
-            if strAttr(window, kAXTitleAttribute).contains(
-                row.description.trimmingCharacters(in: CharacterSet(charactersIn: "“”"))) {
+            if strAttr(window, kAXTitleAttribute).contains(conversationTitle(row.description)) {
                 restored = true
                 break
             }
@@ -1087,6 +1109,16 @@ func runSelfTest() -> Int32 {
     let jsonC = #"{"mode":"allow_all"}"#
     let cc = try! JSONDecoder().decode(Config.self, from: Data(jsonC.utf8))
     check("缺省字段为 nil（回退到 CLI 默认）", cc.switchBackground == nil && cc.idleSeconds == nil)
+
+    print("[会话标题归一化]")
+    check("带引号和状态",
+          conversationTitle("“第九题算子优化方案”，进行中") == "第九题算子优化方案")
+    check("只有引号",
+          conversationTitle("“用户界面重新设计方案”") == "用户界面重新设计方案")
+    check("无修饰",
+          conversationTitle("用户界面重新设计方案") == "用户界面重新设计方案")
+    check("带逗号",
+          conversationTitle("Skill 安装配置，已完成") == "Skill 安装配置")
 
     print("[needs-attention 状态识别]")
     check("中文需要注意", isNeedsAttention("“第九题算子优化方案”，需要注意"))
