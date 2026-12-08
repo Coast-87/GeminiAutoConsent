@@ -33,6 +33,11 @@ struct Options {
     var verbose = false
     var keyFallback = false
     var selfTest = false
+    var switchBackground = false
+    var listSessions = false
+    var watchSessions = false
+    var watchSeconds = 120
+    var idleSeconds = 90
     var intervalMs = 400
 }
 
@@ -49,6 +54,15 @@ func parseArgs() -> Options {
         case "--verbose", "-v": o.verbose = true
         case "--key-fallback": o.keyFallback = true
         case "--self-test": o.selfTest = true
+        case "--switch-background": o.switchBackground = true
+        case "--sessions": o.listSessions = true
+        case "--watch-sessions": o.watchSessions = true
+        case "--watch-seconds":
+            i += 1
+            if i < pending.count, let v = Int(pending[i]) { o.watchSeconds = max(5, v) }
+        case "--idle-seconds":
+            i += 1
+            if i < pending.count, let v = Int(pending[i]) { o.idleSeconds = max(5, v) }
         case "--interval":
             i += 1
             if i < pending.count, let v = Int(pending[i]) { o.intervalMs = max(100, v) }
@@ -61,6 +75,15 @@ func parseArgs() -> Options {
               --dry-run         run forever, log what would be pressed
               --verbose, -v     verbose logging
               --key-fallback    if AXPress fails, activate app and send Cmd+Return
+              --sessions        list sidebar conversations and their status
+              --watch-sessions  passively log conversation state transitions
+                                (never clicks anything)
+              --watch-seconds <n> duration for --watch-sessions, default 120
+              --switch-background
+                                switch to background conversations that show
+                                "needs attention", approve the card, switch back.
+                                Only fires after --idle-seconds of no input.
+              --idle-seconds <n> idle threshold for --switch-background, default 90
               --interval <ms>   poll interval, default 400
 
             Control files:
@@ -132,6 +155,8 @@ struct Config: Decodable {
     let mode: String                 // "allow_all" | "rules"
     let preferAlwaysAllow: Bool?
     let bundleIds: [String]?
+    let switchBackground: Bool?
+    let idleSeconds: Int?
     let holdUnknownCards: Bool?      // 首次遇到未见过的卡片种类时先只记录不点击
     let trustedCardSignatures: [String]?
     let allow: [Rule]?
@@ -144,6 +169,8 @@ let defaultConfigJSON = """
   "preferAlwaysAllow": false,
   "bundleIds": ["com.google.GeminiMacOS"],
   "holdUnknownCards": true,
+  "switchBackground": false,
+  "idleSeconds": 90,
   "trustedCardSignatures": ["运行命令", "网络访问", "Run command", "Network access"],
   "_comment": "mode=allow_all 放行所有权限卡；mode=rules 只放行 allow 命中且未被 deny 命中的卡。bundleIds 为监听的 app。holdUnknownCards=true 时，首次出现的卡片种类只记录不点击，等你手点一次后自动记住。改完即时生效。",
   "allow": [],
@@ -152,6 +179,7 @@ let defaultConfigJSON = """
 """
 
 var currentConfig: Config = Config(mode: "allow_all", preferAlwaysAllow: false, bundleIds: nil,
+                                   switchBackground: false, idleSeconds: nil,
                                    holdUnknownCards: true, trustedCardSignatures: nil,
                                    allow: [], deny: [])
 var configModTime: Date?
@@ -607,6 +635,177 @@ func runningGeminiApps() -> [NSRunningApplication] {
     NSWorkspace.shared.runningApplications.filter { targetBundleIDs.contains($0.bundleIdentifier ?? "") }
 }
 
+// MARK: - Sidebar conversation states
+
+/// Gemini renders each conversation as a flat AXButton whose AXDescription is
+/// "<title>" plus an optional status suffix, localized from
+/// CONVERSATION_STATUS_BADGE_*_A11Y_VALUE. The status is the only structural
+/// signal that a *background* conversation is blocked on a permission card.
+///
+/// Observed values (zh_CN / en):
+///   需要注意        Needs attention          <- blocked, has a pending card
+///   进行中          In progress              <- running
+///   将在恢复联网后发送  Sending when back online
+///   失败            Failed
+///   未读            Unread
+let needsAttentionMarkers = [
+    "需要注意", "Needs attention",
+]
+
+func isNeedsAttention(_ desc: String) -> Bool {
+    for m in needsAttentionMarkers where desc.contains(m) { return true }
+    return false
+}
+
+struct SidebarConversation {
+    let element: AXUIElement
+    let identifier: String
+    let description: String       // full description incl. status suffix
+    var needsAttention: Bool      // background conversation waiting on us
+}
+
+/// Walk the sidebar outline and return every conversation row.
+func sidebarConversations(in window: AXUIElement) -> [SidebarConversation] {
+    var outline: AXUIElement?
+    func findOutline(_ el: AXUIElement, _ depth: Int) {
+        if depth > 24 || outline != nil { return }
+        if strAttr(el, kAXRoleAttribute) == "AXOutline" { outline = el; return }
+        for c in childElements(el) { findOutline(c, depth + 1) }
+    }
+    findOutline(window, 0)
+    guard let o = outline else { return [] }
+
+    // Conversation rows are AXButtons carrying a sidebar.conversation.* id.
+    var result: [SidebarConversation] = []
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if depth > 12 { return }
+        let id = strAttr(el, "AXIdentifier")
+        if id.contains("sidebar.conversation") {
+            let desc = strAttr(el, kAXDescriptionAttribute)
+            result.append(SidebarConversation(
+                element: el,
+                identifier: id,
+                description: desc,
+                needsAttention: isNeedsAttention(desc)))
+            return
+        }
+        for c in childElements(el) { walk(c, depth + 1) }
+    }
+    walk(o, 0)
+    return result
+}
+
+// MARK: - Background conversation switching
+
+/// Seconds since the user last touched keyboard or mouse (system-wide).
+func userIdleSeconds() -> Double {
+    // Pointer activity is the reliable signal for "is the human present".
+    // Synthetic key events (from build tools, other daemons) would otherwise keep
+    // resetting the timer and block background switching forever.
+    let pointerTypes: [CGEventType] = [
+        .mouseMoved, .leftMouseDown, .rightMouseDown,
+        .scrollWheel, .leftMouseDragged, .rightMouseDragged,
+    ]
+    var lowest = Double.greatestFiniteMagnitude
+    for t in pointerTypes {
+        let v = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t)
+        if v < lowest { lowest = v }
+    }
+    return lowest == .greatestFiniteMagnitude ? 9999 : lowest
+}
+
+/// Remember the conversation the user was looking at, so we can switch back.
+var userConversationID: String?
+
+/// Rate limit: do not switch more often than this, and never switch the same
+/// conversation more than a couple of times in a row without user activity.
+var lastSwitchAt: Date = .distantPast
+var switchCounts: [String: Int] = [:]
+
+/// Approve a pending card in a background conversation:
+/// click its sidebar row, wait for the card to render, press allow, switch back.
+///
+/// Only runs when the user has been idle long enough, so it never steals focus
+/// while they are working.
+func approveBackgroundConversation(
+    _ conv: SidebarConversation,
+    in window: AXUIElement,
+    pid: pid_t,
+    opts: Options
+) -> Bool {
+    let now = Date()
+    if now.timeIntervalSince(lastSwitchAt) < 20 { return false }
+    if (switchCounts[conv.identifier] ?? 0) >= 3 { return false }
+
+    let idle = userIdleSeconds()
+    guard idle >= Double(opts.idleSeconds) else {
+        log("后台会话有卡，但用户未空闲（\(Int(idle))s < \(opts.idleSeconds)s），暂不切换")
+        return false
+    }
+
+    // Remember where the user was before we take over.
+    if userConversationID == nil {
+        userConversationID = sidebarConversations(in: window)
+            .first { $0.description.contains("进行中") }?.identifier
+    }
+
+    alwaysLog("后台会话需要注意：切换过去处理 | [\(conv.description.prefix(40))] idle=\(Int(idle))s")
+    lastSwitchAt = now
+    switchCounts[conv.identifier, default: 0] += 1
+
+    // NOTE: AXPress on a sidebar conversation row can report a non-success code
+    // while still switching the conversation, so the return value is not a
+    // reliable success signal. Verify by checking whether the window title
+    // changed instead of trusting the error code.
+    let windowBefore = strAttr(window, kAXTitleAttribute)
+    _ = AXUIElementPerformAction(conv.element, kAXPressAction as CFString)
+
+    var switched = false
+    for _ in 0..<20 {
+        usleep(100_000)
+        let titleNow = strAttr(window, kAXTitleAttribute)
+        if titleNow != windowBefore { switched = true; break }
+    }
+    if !switched {
+        // A conversation whose card is the only change may keep the same title;
+        // the card check below is the real test.
+        log("窗口标题未变化，继续尝试读取卡片")
+    }
+
+    // Wait for that conversation's transcript and card to render.
+    var approved = false
+    for _ in 0..<25 {
+        usleep(120_000)
+        let cards = findCards(in: window, pid: pid)
+        guard let card = cards.first, rulesAllow(card: card), !isUnknownCard(card) else { continue }
+        if opts.dryRun {
+            alwaysLog("DRY-RUN 后台会话将点击允许 | \(card.text.prefix(80))")
+            approved = true
+            break
+        }
+        if press(card.allowButton) == .success {
+            pressedCards[cardIdentity(card)] = PressRecord(pressedAt: Date())
+            signaturePresses[cardSignature(card.text), default: []].append(Date())
+            stats.approved += 1
+            alwaysLog("已自动点击允许（后台会话） | \(card.text.prefix(80))")
+            approved = true
+        }
+        break
+    }
+
+    if !approved {
+        alwaysLog("切过去后未找到可批准卡片，可能是状态已变")
+    }
+
+    // Switch back to where the user was.
+    if let back = userConversationID,
+       let row = sidebarConversations(in: window).first(where: { $0.identifier == back }) {
+        AXUIElementPerformAction(row.element, kAXPressAction as CFString)
+        alwaysLog("已切回原会话")
+    }
+    return approved
+}
+
 @discardableResult
 func scanAndAct(opts: Options) -> [DetectedCard] {
     // --list is a diagnostic path: it must work even while the daemon is paused.
@@ -615,6 +814,11 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         return []
     }
     reloadConfigIfNeeded()
+    if opts.switchBackground == false, currentConfig.switchBackground == true {
+        // Config was edited to enable switching; honour it without a restart.
+    }
+    let effectiveSwitch = opts.switchBackground || (currentConfig.switchBackground ?? false)
+    let effectiveIdle = currentConfig.idleSeconds ?? opts.idleSeconds
 
     var all: [DetectedCard] = []
     for app in runningGeminiApps() {
@@ -634,6 +838,26 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
     // where the user just answered the last one.
     reconcileHeldCards(visible: all)
     prunePressRecords(now: Date())
+
+    // No card in the foreground: a background conversation may still be blocked.
+    // Its sidebar row carries the "needs attention" badge even though its card is
+    // not rendered, so that badge is the only way to notice it.
+    if all.isEmpty && effectiveSwitch && !opts.list {
+        for app in runningGeminiApps() {
+            let ael = AXUIElementCreateApplication(app.processIdentifier)
+            guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
+            let wins = winsV as! CFArray
+            for i in 0..<CFArrayGetCount(wins) {
+                let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
+                let pending = sidebarConversations(in: win).filter { $0.needsAttention }
+                guard let conv = pending.first else { continue }
+                log("检测到 \(pending.count) 个后台会话处于需要注意状态")
+                var switchOpts = opts
+                switchOpts.idleSeconds = effectiveIdle
+                _ = approveBackgroundConversation(conv, in: win, pid: app.processIdentifier, opts: switchOpts)
+            }
+        }
+    }
 
     guard !all.isEmpty else { return [] }
     log("检测到 \(all.count) 张权限卡")
@@ -801,6 +1025,12 @@ func runSelfTest() -> Int32 {
     check("Run command 是卡片标题", isCardHeadline("Run command"))
     check("任务计划不是卡片标题", !isCardHeadline("利用算子技能，优化第九题"))
 
+    print("[needs-attention 状态识别]")
+    check("中文需要注意", isNeedsAttention("“第九题算子优化方案”，需要注意"))
+    check("英文 Needs attention", isNeedsAttention("\"Task\", Needs attention"))
+    check("进行中不算需要注意", !isNeedsAttention("“任务”，进行中"))
+    check("普通标题不算", !isNeedsAttention("Skill 安装配置"))
+
     print("[cardSignature — 同种类不同命令必须同签名]")
     let sigA = cardSignature("运行命令\n命令\nssh npu6 'ls'")
     let sigB = cardSignature("运行命令\n命令\nssh npu7 'rm -rf /tmp/x'")
@@ -820,6 +1050,7 @@ func runSelfTest() -> Int32 {
     func cfg(_ mode: String, allow: [Rule] = [], deny: [Rule] = [],
              hold: Bool = false, trusted: [String] = []) -> Config {
         Config(mode: mode, preferAlwaysAllow: false, bundleIds: nil,
+               switchBackground: false, idleSeconds: nil,
                holdUnknownCards: hold, trustedCardSignatures: trusted,
                allow: allow, deny: deny)
     }
@@ -866,7 +1097,7 @@ func runSelfTest() -> Int32 {
 
 // MARK: - Main
 
-let opts = parsedOptions
+var opts = parsedOptions
 
 if opts.selfTest {
     exit(runSelfTest())
@@ -875,6 +1106,61 @@ if opts.selfTest {
 ensureDirs()
 reloadConfigIfNeeded(force: true)
 loadKnownCards()
+
+// --watch-sessions: passive observer used to validate state detection.
+// Never clicks anything; prints every state transition with timestamps.
+if opts.watchSessions {
+    var last: [String: String] = [:]
+    var lastTitle = ""
+    let deadline = Date().addingTimeInterval(Double(opts.watchSeconds))
+    while Date() < deadline {
+        for app in runningGeminiApps() {
+            let ael = AXUIElementCreateApplication(app.processIdentifier)
+            guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
+            let wins = winsV as! CFArray
+            for i in 0..<CFArrayGetCount(wins) {
+                let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
+                let title = strAttr(win, kAXTitleAttribute)
+                if title != lastTitle {
+                    lastTitle = title
+                    print("[\(timestamp())] window=\(title)")
+                    fflush(stdout)
+                }
+                for c in sidebarConversations(in: win) {
+                    let prev = last[c.identifier] ?? ""
+                    if prev != c.description {
+                        last[c.identifier] = c.description
+                        let mark = c.needsAttention ? "  <<< NEEDS-ATTENTION" : ""
+                        print("[\(timestamp())] \(c.description.prefix(50))\(mark)")
+                        fflush(stdout)
+                    }
+                }
+            }
+        }
+        usleep(120_000)
+    }
+    print("watch complete")
+    exit(0)
+}
+
+if opts.listSessions {
+    for app in runningGeminiApps() {
+        let ael = AXUIElementCreateApplication(app.processIdentifier)
+        guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
+        let wins = winsV as! CFArray
+        for i in 0..<CFArrayGetCount(wins) {
+            let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
+            print("WINDOW: \(strAttr(win, kAXTitleAttribute))")
+            let convs = sidebarConversations(in: win)
+            print("conversations=\(convs.count)")
+            for c in convs {
+                let mark = c.needsAttention ? "NEEDS-ATTENTION" : "-"
+                print("  [\(mark)] \(c.description)")
+            }
+        }
+    }
+    exit(0)
+}
 
 if !AXIsProcessTrusted() {
     // Under launchd there is no interactive console: trigger the system consent
@@ -898,7 +1184,13 @@ if !AXIsProcessTrusted() {
     exit(78)
 }
 
-alwaysLog("启动 mode=\(currentConfig.mode) perms=ok")
+// Config can turn background switching on without a command-line flag.
+if let cfgSwitch = currentConfig.switchBackground, cfgSwitch {
+    opts.switchBackground = true
+}
+if let cfgIdle = currentConfig.idleSeconds { opts.idleSeconds = cfgIdle }
+
+alwaysLog("启动 mode=\(currentConfig.mode) perms=ok switchBackground=\(opts.switchBackground) idle=\(opts.idleSeconds)s")
 
 if opts.list || opts.once {
     scanAndAct(opts: opts)
