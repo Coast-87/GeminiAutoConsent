@@ -192,6 +192,8 @@ bash scripts/diagnose.sh
 BIN="$HOME/Library/Application Support/GeminiAutoConsent/bin/gemini-autoconsent"
 
 $BIN --list           # 只列出当前检测到的卡，不点击
+$BIN --sessions       # 列出所有会话及其状态（只读）
+$BIN --watch-sessions # 被动记录会话状态变化，不点击
 $BIN --once           # 扫一次，处理完退出
 $BIN --dry-run        # 常驻但不点，只记录"会点什么"
 $BIN --self-test      # 单元自检（23 项），不接触 Gemini、不写日志
@@ -213,6 +215,52 @@ CARD type=run_command [known] sig="运行命令" pid=22134 action=允许 text=�
 
 <br>
 
+## 多会话
+
+Gemini 是单窗口 + 单对话渲染：无论你开了几个会话，AX 树里只存在**当前激活**那个对话的节点。后台会话弹出的确认卡在 AX 树里完全不存在，扫描窗口永远看不到。
+
+但 sidebar 里每个会话是一个 `AXButton`，`AXDescription` 带本地化状态后缀，取自 `CONVERSATION_STATUS_BADGE_*_A11Y_VALUE`：
+
+| 状态 | 中文 | 英文 | 含义 |
+|---|---|---|---|
+| `NEEDS_ATTENTION` | 需要注意 | Needs attention | **有待处理的卡片** |
+| `IN_PROGRESS` | 进行中 | In progress | 正在运行 |
+| `PENDING_SEND` | 将在恢复联网后发送 | Sending when back online | 离线排队 |
+| `FAILED` | 失败 | Failed | 出错 |
+| `UNREAD` | 未读 | Unread | 有未读内容 |
+
+`需要注意` 就是后台会话被卡住的唯一结构信号。开启 `switchBackground` 后：
+
+```
+检测到后台会话「需要注意」
+   ↓  用户空闲 ≥ idleSeconds（默认 90s）
+点 sidebar 行切过去
+   ↓  等卡片渲染（最多 3s）
+点「允许」
+   ↓
+点原文会话行切回
+```
+
+**安全约束**
+
+- 只在你**指针静止**超过 `idleSeconds` 时才切换，你操作时绝不抢窗口
+- 同一会话最多连续切换 3 次，两次切换至少间隔 20s
+- 未知卡片种类仍然只记录不碰
+- 切换期间若卡片规则不通过，立即切回、不点
+
+**查看当前会话状态**
+
+```bash
+$BIN --sessions
+WINDOW: Gemini - 用户界面重新设计方案
+conversations=16
+  [NEEDS-ATTENTION] “第九题算子优化方案”，需要注意
+  [-] “用户界面重新设计方案”，进行中
+  [-] Skill 安装配置
+```
+
+注意：**窗口标题不反映当前会话内容**。实测出现过标题写着会话 A、实际渲染的是会话 B 的情况，判断会话请只看 sidebar 状态行。
+
 ## 配置
 
 配置文件：`~/Library/Application Support/GeminiAutoConsent/rules.json`，**改动即时生效**。
@@ -222,6 +270,8 @@ CARD type=run_command [known] sig="运行命令" pid=22134 action=允许 text=�
   "mode": "allow_all",
   "preferAlwaysAllow": false,
   "bundleIds": ["com.google.GeminiMacOS"],
+  "switchBackground": true,
+  "idleSeconds": 90,
   "holdUnknownCards": true,
   "trustedCardSignatures": ["运行命令", "网络访问", "Run command", "Network access"],
   "allow": [],
@@ -234,6 +284,8 @@ CARD type=run_command [known] sig="运行命令" pid=22134 action=允许 text=�
 | `mode` | string | `allow_all` 全放行 / `rules` 只放行 `allow` 命中项 |
 | `preferAlwaysAllow` | bool | 优先点「始终允许」（若卡片提供该按钮） |
 | `bundleIds` | array | 监听的 app，可加 `com.google.Antigravity` 等 |
+| `switchBackground` | bool | 检测后台会话「需要注意」并切换批准 |
+| `idleSeconds` | int | 切换前要求的空闲秒数，默认 90 |
 | `holdUnknownCards` | bool | 首次出现的卡片种类只记录不点击 |
 | `trustedCardSignatures` | array | 视为已信任的卡片标题（卡片的短标题行） |
 | `allow` / `deny` | array | 规则列表，`deny` 优先级最高 |
@@ -391,6 +443,8 @@ TCC 是按「签名身份 + bundle id」记账的，ad-hoc 签名每次重编都
 | 情况 | 行为 |
 |---|---|
 | Gemini 被 ⌘H 隐藏 / 窗口全关 | AX 树无卡片节点，不点击；卡片等你回来手点 |
+| 后台会话有卡（你切走了） | 默认不处理；开启 `switchBackground` 且你空闲时会切过去处理 |
+| 窗口标题与会话内容不符 | 已知现象，判断会话只看 sidebar 状态，不看标题 |
 | Gemini 窗口最小化到 Dock | 同上，取决于是否保留 AX 节点 |
 | 卡片文案因版本升级变化 | `--list` 可快速确认；必要时在 `buttonKind()` 补关键词 |
 | 未知卡片种类 | 默认 hold，记录并留给你判断 |
