@@ -303,6 +303,46 @@ func collectText(_ el: AXUIElement, depth: Int = 0, into out: inout [String]) {
     for c in childElements(el) { collectText(c, depth: depth + 1, into: &out) }
 }
 
+/// Everything the walker needs from one node, fetched in a SINGLE AX round trip.
+///
+/// Each AX query is a synchronous IPC into Gemini's main thread. When the app is
+/// generating a reply that thread is busy, and individual calls slow from ~0.1ms
+/// to 10-90ms. A per-attribute walk costs 2-5 round trips per node; batching them
+/// into one AXUIElementCopyMultipleAttributeValues call measured ~44x faster.
+struct NodeAttrs {
+    let role: String
+    let children: [AXUIElement]
+    let identifier: String
+    let description: String
+    let title: String
+}
+
+let nodeAttrNames = ["AXRole", "AXChildren", "AXIdentifier", "AXDescription", "AXTitle"] as CFArray
+
+func nodeAttrs(_ el: AXUIElement) -> NodeAttrs {
+    var out: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(el, nodeAttrNames,
+                                                    AXCopyMultipleAttributeOptions(rawValue: 0), &out)
+    if err == .success, let arr = out as? [Any], arr.count == 5 {
+        return NodeAttrs(
+            role: (arr[0] as? String) ?? "",
+            children: (arr[1] as? [AXUIElement]) ?? [],
+            identifier: (arr[2] as? String) ?? "",
+            description: (arr[3] as? String) ?? "",
+            title: (arr[4] as? String) ?? "")
+    }
+    // Batched fetch failed for this node (transient AX error while Gemini is
+    // busy, or an unsupported attribute). Fall back to individual reads rather
+    // than dropping the node — dropping a node also drops its whole subtree
+    // and could hide a card.
+    return NodeAttrs(
+        role: strAttr(el, kAXRoleAttribute),
+        children: childElements(el),
+        identifier: strAttr(el, "AXIdentifier"),
+        description: strAttr(el, kAXDescriptionAttribute),
+        title: strAttr(el, kAXTitleAttribute))
+}
+
 /// Walk a window subtree looking for an allow/deny button pair.
 func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
     var allowNodes: [(AXUIElement, AXUIElement?, ButtonKind)] = []
@@ -310,11 +350,10 @@ func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
 
     func walk(_ el: AXUIElement, _ depth: Int) {
         if depth > 64 { return }
-        if strAttr(el, kAXRoleAttribute) == "AXButton" {
-            let id = strAttr(el, "AXIdentifier")
-            let desc = strAttr(el, kAXDescriptionAttribute)
-            let title = strAttr(el, kAXTitleAttribute)
-            if let kind = buttonKind(id: id, desc: desc, title: title) {
+        let a = nodeAttrs(el)
+        if a.role == "AXOutline" { return }   // sidebar: conversations, never a card
+        if a.role == "AXButton" {
+            if let kind = buttonKind(id: a.identifier, desc: a.description, title: a.title) {
                 switch kind {
                 case .allow: allowNodes.append((el, nil, .allow))
                 case .alwaysAllow: allowNodes.append((el, nil, .alwaysAllow))
@@ -322,7 +361,7 @@ func findCards(in window: AXUIElement, pid: pid_t) -> [DetectedCard] {
                 }
             }
         }
-        for c in childElements(el) { walk(c, depth + 1) }
+        for c in a.children { walk(c, depth + 1) }
     }
     walk(window, 0)
 
@@ -860,9 +899,11 @@ func approveBackgroundConversation(
         log("窗口标题未变化，继续尝试读取卡片")
     }
 
-    // Wait for that conversation's transcript and card to render.
+    // Wait for that conversation's transcript and card to render. Few
+    // iterations only: every iteration is a full AX tree walk, which can take
+    // tens of seconds while Gemini is busy.
     var approved = false
-    for _ in 0..<25 {
+    for _ in 0..<6 {
         usleep(120_000)
         let cards = findCards(in: window, pid: pid)
         guard let card = cards.first, rulesAllow(card: card), !isUnknownCard(card) else { continue }
