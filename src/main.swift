@@ -588,8 +588,14 @@ var heldLoggedSigs: Set<String> = []
 /// A held card that is gone next scan means the user answered it by hand.
 var heldSignatures: [String: Date] = [:]
 
-/// Press counts per signature, used to break loops where the app re-renders a
-/// fresh button element for the same pending question after every press.
+/// Press timestamps per card identity (content key), used to break a loop where
+/// the same pending question keeps re-rendering after every press.
+///
+/// Must be keyed on the concrete card identity, NOT on the card signature: the
+/// signature for every run_command card is the same ("运行命令"), so keying on it
+/// made three unrelated commands within 60s look like one stuck card and blocked
+/// every following card of that kind — that is the "some cards never get clicked"
+/// bug reported by users.
 var signaturePresses: [String: [Date]] = [:]
 
 /// pressedCards is keyed by an element hash that can be reused once an element
@@ -866,8 +872,9 @@ func approveBackgroundConversation(
             break
         }
         if press(card.allowButton) == .success {
-            pressedCards[cardIdentity(card)] = PressRecord(pressedAt: Date())
-            signaturePresses[cardSignature(card.text), default: []].append(Date())
+            let bgIdentity = cardIdentity(card)
+            pressedCards[bgIdentity] = PressRecord(pressedAt: Date())
+            signaturePresses[bgIdentity, default: []].append(Date())
             stats.approved += 1
             alwaysLog("已自动点击允许（后台会话） | \(card.text.prefix(80))")
             approved = true
@@ -903,6 +910,21 @@ func approveBackgroundConversation(
     return approved
 }
 
+/// Scan every Gemini window for permission cards.
+func collectAllCards() -> [DetectedCard] {
+    var all: [DetectedCard] = []
+    for app in runningGeminiApps() {
+        let ael = AXUIElementCreateApplication(app.processIdentifier)
+        guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
+        let wins = winsV as! CFArray
+        for i in 0..<CFArrayGetCount(wins) {
+            let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
+            all.append(contentsOf: findCards(in: win, pid: app.processIdentifier))
+        }
+    }
+    return all
+}
+
 @discardableResult
 func scanAndAct(opts: Options) -> [DetectedCard] {
     // --list is a diagnostic path: it must work even while the daemon is paused.
@@ -921,16 +943,7 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
     let switchMode = opts.switchBackground ? "cli" : (currentConfig.switchBackground == true ? "config" : "off")
 
     var all: [DetectedCard] = []
-    for app in runningGeminiApps() {
-        let ael = AXUIElementCreateApplication(app.processIdentifier)
-        guard let winsV = attr(ael, kAXWindowsAttribute), CFGetTypeID(winsV) == CFArrayGetTypeID() else { continue }
-        let wins = winsV as! CFArray
-        for i in 0..<CFArrayGetCount(wins) {
-            let win = unsafeBitCast(CFArrayGetValueAtIndex(wins, i), to: AXUIElement.self)
-            let cards = findCards(in: win, pid: app.processIdentifier)
-            all.append(contentsOf: cards)
-        }
-    }
+    all = collectAllCards()
 
     // Cards that were held back and are no longer on screen were resolved by the
     // user. That is our signal to trust the signature and auto-press next time.
@@ -978,13 +991,15 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         if pressedCards[identity] != nil {
             continue
         }
-        // Loop breaker for the case where the element identity itself changes on
-        // every render: cap presses of one card *kind* within a short window.
-        let recentPresses = (signaturePresses[signature] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        // Loop breaker: if this exact question has been pressed 3 times within
+        // 60s and is still on screen, something is wrong with it. Keyed on the
+        // concrete card identity so unrelated cards of the same kind are never
+        // affected.
+        let recentPresses = (signaturePresses[identity] ?? []).filter { now.timeIntervalSince($0) < 60 }
         if recentPresses.count >= 3 {
-            if !stuckCards.contains(signature) {
-                stuckCards.insert(signature)
-                alwaysLog("同一类卡片 60 秒内已点 \(recentPresses.count) 次仍未消失，判定为卡死，暂停处理该类卡片并留给你手点 | sig=\"\(signature)\"")
+            if !stuckCards.contains(identity) {
+                stuckCards.insert(identity)
+                alwaysLog("同一张卡片 60 秒内已点 \(recentPresses.count) 次仍未消失，判定为卡死，暂停处理并留给你手点 | \(card.text.prefix(80).replacingOccurrences(of: "\n", with: " "))")
             }
             continue
         }
@@ -1026,7 +1041,7 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
         if err == .success {
             stats.approved += 1
             pressedCards[identity] = PressRecord(pressedAt: now)
-            signaturePresses[signature, default: []].append(now)
+            signaturePresses[identity, default: []].append(now)
             alwaysLog("已自动点击\(label) | \(card.cardType) | \(card.text.prefix(100).replacingOccurrences(of: "\n", with: " "))")
             if opts.verbose { dumpCard(card) }
         } else if opts.keyFallback {
@@ -1035,11 +1050,25 @@ func scanAndAct(opts: Options) -> [DetectedCard] {
             usleep(120_000)
             sendCmdReturn(fallbackShift: label == "始终允许")
             pressedCards[identity] = PressRecord(pressedAt: now)
-            signaturePresses[signature, default: []].append(now)
+            signaturePresses[identity, default: []].append(now)
             alwaysLog("已用键盘兜底批准 | \(card.cardType)")
         } else {
-            stats.pressFailures += 1
-            alwaysLog("AXPress 失败 err=\(err.rawValue)，未点击（可用 --key-fallback 启用键盘兜底）")
+            // kAXErrorCannotComplete (-25204) usually means the AX request timed
+            // out while Gemini was busy. The press often still lands. Re-scan
+            // after a short pause to see whether the card is gone before calling
+            // it a failure.
+            usleep(350_000)
+            let stillThere = collectAllCards().contains { cardIdentity($0) == identity }
+            if !stillThere {
+                stats.approved += 1
+                pressedCards[identity] = PressRecord(pressedAt: now)
+                signaturePresses[identity, default: []].append(now)
+                alwaysLog("AXPress 返回 err=\(err.rawValue) 但卡片已消失，视为批准成功 | \(card.text.prefix(80).replacingOccurrences(of: "\n", with: " "))")
+            } else {
+                stats.pressFailures += 1
+                alwaysLog("AXPress 失败 err=\(err.rawValue)，卡片仍在（可用 --key-fallback 启用键盘兜底） | \(card.text.prefix(80).replacingOccurrences(of: "\n", with: " "))")
+                // Don't mark as pressed: next scan will retry.
+            }
         }
     }
     return all
